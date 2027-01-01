@@ -169,6 +169,20 @@ class Bridge:
             log(f"[模型异常] {exc}")
             return "连不上模型，等一下再问我。"
 
+    async def interrupt(self) -> None:
+        """强制停掉音箱当前播放。小爱可能正在抢答，pause 只是暂停，stop 更彻底。"""
+        try:
+            ok = await self.mina.player_stop(self.device["deviceID"])
+            log(f"[抢断] player_stop={ok}")
+            return
+        except Exception as exc:
+            log(f"[抢断] stop 失败: {exc}")
+        try:
+            await self.mina.player_pause(self.device["deviceID"])
+            log("[抢断] 退回 player_pause")
+        except Exception as exc:
+            log(f"[抢断] pause 也失败: {exc}")
+
     async def _tts_once(self, text: str) -> bool:
         for attempt in range(1, 4):
             try:
@@ -186,6 +200,9 @@ class Bridge:
         sentences = split_sentences(text) or [text]
         log(f"[播报] 共 {len(sentences)} 句")
         for idx, sent in enumerate(sentences):
+            if idx == 0:
+                await self.interrupt()  # 抢在开口之前清一次，别让残留的播放挡住
+                await asyncio.sleep(0.2)
             ok = await self._tts_once(sent)
             if not ok:
                 log(f"[播报] 放弃第 {idx + 1} 句")
@@ -214,11 +231,7 @@ class Bridge:
                     continue
                 # 先掐断小爱可能正在进行的原生回答，再去问模型：
                 # 模型要跑 1 秒多，等它返回再掐就晚了半句
-                try:
-                    await self.mina.player_pause(self.device["deviceID"])
-                    log("[抢断] 已暂停小爱的原生播报")
-                except Exception as exc:
-                    log(f"[抢断失败] {exc}")
+                await self.interrupt()
                 answer = await asyncio.to_thread(self.ask_llm, q)
                 log(f"[回答] {answer}")
                 await self.speak(answer)
