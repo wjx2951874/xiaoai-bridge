@@ -3,16 +3,16 @@
 循环逻辑：
   1. 轮询小米云端对话记录，拿用户说的话（ASR 文本）
   2. 以「帮我 / 请 / 问一下」开头 → 认为是要交给大模型处理的
-  3. 调 OpenAI 兼容接口拿回答（没配 key 时降级为复述模式）
-  4. 用音箱原生 TTS 播报
-
-没有小米账号密码，靠 .mi.token 里的 passToken 换服务令牌，令牌失效会自动重登。
+  3. 先掐断小爱可能正在进行的原生回答，再调 OpenAI 兼容接口
+  4. 回答按标点切句，一句一句连续 TTS，避免长文本被截断、也更像人在说
+  5. 保留最近几轮对话，能接着聊
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -28,6 +28,8 @@ UA = (
 )
 KEY_WORDS = ("帮我", "请", "问一下", "查一下")
 POLL_SECONDS = 0.8
+MAX_HISTORY_TURNS = 4  # 保留最近 4 轮，太多会拖慢首字响应
+SENTENCE_GAP = 0.35  # 句间停顿，按前一句长度动态调整
 
 
 def log(msg: str) -> None:
@@ -50,6 +52,12 @@ def load_env() -> dict:
     return conf
 
 
+def split_sentences(text: str) -> list[str]:
+    """按中英文标点切句，丢掉纯符号碎片。"""
+    parts = re.split(r"(?<=[。！？；!?;\n])", text)
+    return [p.strip() for p in parts if p.strip() and len(p.strip()) > 0]
+
+
 class Bridge:
     def __init__(self) -> None:
         self.conf = load_env()
@@ -58,18 +66,19 @@ class Bridge:
         self.device = None
         self.cookies = {}
         self.last_time = 0
+        self.history: list[dict] = []
         self.system_prompt = (
-            "你是运行在 DeepSeek 的 V4.1 Flash 模型（模型 id: deepseek-flash）上的语音助手，"
-            "通过 Demu 桥接服务接入这台小爱音箱。你和小米的小爱同学是两个不同的东西，"
-            "被问到是谁、用的什么模型时，要如实说明你是 DeepSeek 的模型，不要冒充小爱同学。"
-            "回答会被逐字朗读出来，所以必须口语化、简短，控制在 60 字以内，"
-            "不要用 Markdown、列表、括号说明，也不要念表情符号。"
-            "直接说结论，不要说「我这边看不到」「我无法访问」这类客套；"
-            "如果对方连着问了好几件事，就一件一件简短回答，别漏。"
+            "你是接在这台小爱音箱上的语音助手，底层是 DeepSeek 的 V4.1 Flash 模型"
+            "（模型 id: deepseek-flash），通过 Demu 桥接服务接入。"
+            "你和小米的小爱同学是两个不同的东西，被问到是谁、用的什么模型时如实说明，不要冒充小爱。"
+            "说话要像家里那种靠谱的熟人：自然、有温度、不端着。"
+            "回答会被逐字念出来，所以别提 Markdown、列表、括号、表情符号、网址。"
+            "长度按问题来，能一句话说清就一句话，需要展开就两三句，别超过一百字。"
+            "直接说结论，不要讲「我这边看不到」「我无法访问」这类客套；"
+            "确实办不到就直说办不到，并给个替代办法。"
             "用户口语里「X 是谁的」「X 是哪家的」一般是在问 X 属于哪家公司，"
-            "按公司归属直说（比如微信是腾讯的、支付宝是蚂蚁集团的），"
-            "不要理解成在问谁的账号。"
-            "如果一句话里连问了几样东西，就按顺序一件一句地答全，不要漏。"
+            "按归属直说（比如微信是腾讯的、支付宝是蚂蚁集团的），不要理解成在问谁的账号。"
+            "一句话里连问了几样东西，就按顺序一件一句地答全，不要漏。"
             "语音识别可能有错字，按发音猜它的本意，不要反问对方说了什么。"
         )
 
@@ -126,51 +135,64 @@ class Bridge:
         key = self.conf.get("LLM_API_KEY")
         if not key:
             return f"你说的是，{question.lstrip('帮我请').strip('，。？')}。模型还没接上，我先复述一遍。"
+
         base = self.conf.get("LLM_BASE_URL", "https://api.deepseek.com").rstrip("/")
-        body = {
-            "model": self.conf.get("LLM_MODEL", "deepseek-flash"),
-            "messages": [
-                {"role": "system", "content": self.system_prompt},
-                {"role": "user", "content": question},
-            ],
-            "max_tokens": 2000,
-        }
+        messages = [{"role": "system", "content": self.system_prompt}]
+        messages.extend(self.history)
+        messages.append({"role": "user", "content": question})
+
         try:
             r = requests.post(
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json=body,
-                timeout=60,
+                json={
+                    "model": self.conf.get("LLM_MODEL", "deepseek-flash"),
+                    "messages": messages,
+                    "max_tokens": 2000,
+                },
+                timeout=90,
             )
             data = r.json()
             if r.status_code != 200:
                 log(f"[模型错误] {r.status_code} {json.dumps(data, ensure_ascii=False)[:300]}")
-                return "模型这边出了点问题，稍后再试一次。"
+                return "模型这边出了点问题，稍后再问我一次。"
             msg = data["choices"][0]["message"]
             text = (msg.get("content") or msg.get("reasoning_content") or "").strip()
-            return text or "这次没想出答案。"
+            if not text:
+                return "这次没想出答案。"
+            # 记入上下文，下一句能接着聊
+            self.history.append({"role": "user", "content": question})
+            self.history.append({"role": "assistant", "content": text})
+            self.history = self.history[-MAX_HISTORY_TURNS * 2:]
+            return text
         except Exception as exc:
             log(f"[模型异常] {exc}")
             return "连不上模型，等一下再问我。"
 
-    async def speak(self, text: str) -> None:
-        """播报，mi 云到设备的通道偶尔会超时，重试几次再放弃。"""
+    async def _tts_once(self, text: str) -> bool:
         for attempt in range(1, 4):
             try:
-                # 小爱自己有 NLP，常在 2 秒内先答一遍；播报前先把它正在说的掐掉，少一点双声
-                try:
-                    await self.mina.player_pause(self.device["deviceID"])
-                except Exception:
-                    pass
                 ok = await self.mina.text_to_speech(self.device["deviceID"], text)
                 if ok:
-                    log(f"[播报] 成功(第{attempt}次) :: {text[:80]}")
-                    return
+                    return True
                 log(f"[播报] 第{attempt}次返回假值")
             except Exception as exc:
                 log(f"[播报] 第{attempt}次失败: {exc}")
             await asyncio.sleep(2)
-        log("[播报] 三次都没成功，放弃这条")
+        return False
+
+    async def speak(self, text: str) -> None:
+        """逐句播报：长文本一次性下发容易被截断，也会显得像机器念稿。"""
+        sentences = split_sentences(text) or [text]
+        log(f"[播报] 共 {len(sentences)} 句")
+        for idx, sent in enumerate(sentences):
+            ok = await self._tts_once(sent)
+            if not ok:
+                log(f"[播报] 放弃第 {idx + 1} 句")
+                return
+            # 等这句话念完再念下一句：按每秒约 4.5 个字估算
+            pause = len(sent) / 4.5 + SENTENCE_GAP
+            await asyncio.sleep(pause)
 
     async def run(self) -> None:
         await self.setup()
@@ -198,7 +220,7 @@ class Bridge:
                 except Exception as exc:
                     log(f"[抢断失败] {exc}")
                 answer = await asyncio.to_thread(self.ask_llm, q)
-                log(f"[回答] {answer[:120]}")
+                log(f"[回答] {answer}")
                 await self.speak(answer)
             await asyncio.sleep(POLL_SECONDS)
 
