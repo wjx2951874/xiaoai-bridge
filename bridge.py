@@ -27,7 +27,7 @@ UA = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 KEY_WORDS = ("帮我", "请", "问一下", "查一下")
-POLL_SECONDS = 1.5
+POLL_SECONDS = 0.8
 
 
 def log(msg: str) -> None:
@@ -59,8 +59,14 @@ class Bridge:
         self.cookies = {}
         self.last_time = 0
         self.system_prompt = (
-            "你是一个接在智能音箱上的语音助手。回答会被逐字朗读出来，"
-            "所以必须口语化、简短，控制在 60 字以内，不要用 Markdown、列表和括号说明。"
+            "你是运行在 DeepSeek 的 V4.1 Flash 模型（模型 id: deepseek-flash）上的语音助手，"
+            "通过 Demu 桥接服务接入这台小爱音箱。你和小米的小爱同学是两个不同的东西，"
+            "被问到是谁、用的什么模型时，要如实说明你是 DeepSeek 的模型，不要冒充小爱同学。"
+            "回答会被逐字朗读出来，所以必须口语化、简短，控制在 60 字以内，"
+            "不要用 Markdown、列表、括号说明，也不要念表情符号。"
+            "直接说结论，不要说「我这边看不到」「我无法访问」这类客套；"
+            "如果对方连着问了好几件事，就一件一件简短回答，别漏。"
+            "语音识别可能有错字，按发音猜它的本意，不要反问对方说了什么。"
         )
 
     async def setup(self) -> None:
@@ -82,6 +88,12 @@ class Bridge:
             self.last_time = max((int(r.get("time", 0)) for r in self.fetch()), default=0)
             self.save_state()
         log(f"基线时间={self.last_time}，只处理比它新的问句")
+
+        try:
+            await self.mina.player_set_volume(self.device["deviceID"], 70)
+            log("音量已固定为 70")
+        except Exception as exc:
+            log(f"[音量设置失败] {exc}")
 
         mode = "大模型" if self.conf.get("LLM_API_KEY") else "复述"
         log(f"当前模式: {mode}（模型={self.conf.get('LLM_MODEL', '-')}）")
@@ -117,7 +129,7 @@ class Bridge:
                 {"role": "system", "content": self.system_prompt},
                 {"role": "user", "content": question},
             ],
-            "max_tokens": 800,
+            "max_tokens": 2000,
         }
         try:
             r = requests.post(
@@ -138,11 +150,23 @@ class Bridge:
             return "连不上模型，等一下再问我。"
 
     async def speak(self, text: str) -> None:
-        try:
-            ok = await self.mina.text_to_speech(self.device["deviceID"], text)
-            log(f"[播报] {ok} :: {text[:80]}")
-        except Exception as exc:
-            log(f"[播报异常] {exc}")
+        """播报，mi 云到设备的通道偶尔会超时，重试几次再放弃。"""
+        for attempt in range(1, 4):
+            try:
+                # 小爱自己有 NLP，常在 2 秒内先答一遍；播报前先把它正在说的掐掉，少一点双声
+                try:
+                    await self.mina.player_pause(self.device["deviceID"])
+                except Exception:
+                    pass
+                ok = await self.mina.text_to_speech(self.device["deviceID"], text)
+                if ok:
+                    log(f"[播报] 成功(第{attempt}次) :: {text[:80]}")
+                    return
+                log(f"[播报] 第{attempt}次返回假值")
+            except Exception as exc:
+                log(f"[播报] 第{attempt}次失败: {exc}")
+            await asyncio.sleep(2)
+        log("[播报] 三次都没成功，放弃这条")
 
     async def run(self) -> None:
         await self.setup()
@@ -162,6 +186,13 @@ class Bridge:
                 if not any(q.startswith(k) for k in KEY_WORDS):
                     log("[跳过] 不是交办类型的问句，交给小爱自己处理")
                     continue
+                # 先掐断小爱可能正在进行的原生回答，再去问模型：
+                # 模型要跑 1 秒多，等它返回再掐就晚了半句
+                try:
+                    await self.mina.player_pause(self.device["deviceID"])
+                    log("[抢断] 已暂停小爱的原生播报")
+                except Exception as exc:
+                    log(f"[抢断失败] {exc}")
                 answer = await asyncio.to_thread(self.ask_llm, q)
                 log(f"[回答] {answer[:120]}")
                 await self.speak(answer)
