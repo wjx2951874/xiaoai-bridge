@@ -1,0 +1,17 @@
+[Unit]
+Description=Xiaoai Speaker LLM Bridge
+After=network-online.target tailscaled-poll.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/xiaoai
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/proxychains4 -q -f /opt/xiaoai/proxychains.conf /opt/xiaoai/.venv/bin/python /opt/xiaoai/bridge.py
+Restart=always
+RestartSec=5
+StandardOutput=append:/opt/xiaoai/bridge.log
+StandardError=append:/opt/xiaoai/bridge.log
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+.venv/
+.env
+*.token
+.mi.token
+.bridge_state.json
+bridge.log
+qr.png
+qr_result.json
+otp.txt
+.data/
+__pycache__/
+*.pyc
