@@ -2,10 +2,11 @@
 
 循环逻辑：
   1. 轮询小米云端对话记录，拿用户说的话（ASR 文本）
-  2. 以「帮我 / 请 / 问一下」开头 → 认为是要交给大模型处理的
-  3. 先掐断小爱可能正在进行的原生回答，再调 OpenAI 兼容接口
-  4. 回答按标点切句，一句一句连续 TTS，避免长文本被截断、也更像人在说
-  5. 保留最近几轮对话，能接着聊
+  2. 以「帮我 / 请 / 问一下 / 查一下」开头 → 认为是要交给大模型处理的
+  3. 立刻抢占播放通道（小爱自己的 NLP 常抢先作答）
+  4. 流式调用大模型：它吐出第一句我们就念第一句，不等全文
+  5. 关掉模型的思考模式，把首字延迟压到一秒以内
+  6. 保留最近几轮对话，能接着聊
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import asyncio
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -29,7 +31,9 @@ UA = (
 KEY_WORDS = ("帮我", "请", "问一下", "查一下")
 POLL_SECONDS = 0.8
 MAX_HISTORY_TURNS = 4  # 保留最近 4 轮，太多会拖慢首字响应
-SENTENCE_GAP = 0.35  # 句间停顿，按前一句长度动态调整
+SENTENCE_GAP = 0.3  # 句间停顿，按前一句长度动态调整
+MIN_SENTENCE_LEN = 6  # 太短的片段不单独念，攒够再播
+SENTENCE_END = re.compile(r"[。！？；!?;\n]")
 
 
 def log(msg: str) -> None:
@@ -55,7 +59,7 @@ def load_env() -> dict:
 def split_sentences(text: str) -> list[str]:
     """按中英文标点切句，丢掉纯符号碎片。"""
     parts = re.split(r"(?<=[。！？；!?;\n])", text)
-    return [p.strip() for p in parts if p.strip() and len(p.strip()) > 0]
+    return [p.strip() for p in parts if p.strip()]
 
 
 class Bridge:
@@ -109,7 +113,7 @@ class Bridge:
             log(f"[音量设置失败] {exc}")
 
         mode = "大模型" if self.conf.get("LLM_API_KEY") else "复述"
-        log(f"当前模式: {mode}（模型={self.conf.get('LLM_MODEL', '-')}）")
+        log(f"当前模式: {mode}（模型={self.conf.get('LLM_MODEL', '-')}，流式）")
 
     def save_state(self) -> None:
         STATE.write_text(json.dumps({"last_time": self.last_time}), encoding="utf-8")
@@ -131,43 +135,67 @@ class Bridge:
             log(f"[轮询异常] {exc}")
             return []
 
-    def ask_llm(self, question: str) -> str:
+    def _stream_producer(self, question: str, queue: asyncio.Queue, loop, err: list[str]) -> None:
+        """在线程里读 SSE，攒够一句就丢进队列，让播报不必等全文。"""
         key = self.conf.get("LLM_API_KEY")
-        if not key:
-            return f"你说的是，{question.lstrip('帮我请').strip('，。？')}。模型还没接上，我先复述一遍。"
-
         base = self.conf.get("LLM_BASE_URL", "https://api.deepseek.com").rstrip("/")
         messages = [{"role": "system", "content": self.system_prompt}]
         messages.extend(self.history)
         messages.append({"role": "user", "content": question})
 
+        buffer = ""
         try:
-            r = requests.post(
+            with requests.post(
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                 json={
                     "model": self.conf.get("LLM_MODEL", "deepseek-flash"),
                     "messages": messages,
                     "max_tokens": 2000,
+                    "stream": True,
+                    "thinking": {"type": "disabled"},  # 先想后答会白等一秒，语音场景不要
                 },
+                stream=True,
                 timeout=90,
-            )
-            data = r.json()
-            if r.status_code != 200:
-                log(f"[模型错误] {r.status_code} {json.dumps(data, ensure_ascii=False)[:300]}")
-                return "模型这边出了点问题，稍后再问我一次。"
-            msg = data["choices"][0]["message"]
-            text = (msg.get("content") or msg.get("reasoning_content") or "").strip()
-            if not text:
-                return "这次没想出答案。"
-            # 记入上下文，下一句能接着聊
-            self.history.append({"role": "user", "content": question})
-            self.history.append({"role": "assistant", "content": text})
-            self.history = self.history[-MAX_HISTORY_TURNS * 2:]
-            return text
+            ) as resp:
+                if resp.status_code != 200:
+                    err.append(f"http {resp.status_code}: {resp.text[:200]}")
+                    return
+                for raw in resp.iter_lines(decode_unicode=True):
+                    if not raw or not raw.startswith("data:"):
+                        continue
+                    data = raw[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                    except ValueError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    piece = (choices[0].get("delta") or {}).get("content") or ""
+                    if not piece:
+                        continue
+                    buffer += piece
+                    while True:
+                        m = SENTENCE_END.search(buffer)
+                        if not m:
+                            break
+                        cut = m.end()
+                        sent = buffer[:cut].strip()
+                        # 太短（“嗯。”之类）就先攒着，免得念得支离破碎
+                        if len(sent) < MIN_SENTENCE_LEN and buffer[cut:].strip():
+                            break
+                        buffer = buffer[cut:]
+                        if sent:
+                            asyncio.run_coroutine_threadsafe(queue.put(sent), loop)
+            if buffer.strip():
+                asyncio.run_coroutine_threadsafe(queue.put(buffer.strip()), loop)
         except Exception as exc:
-            log(f"[模型异常] {exc}")
-            return "连不上模型，等一下再问我。"
+            err.append(f"{type(exc).__name__}: {exc}")
+        finally:
+            asyncio.run_coroutine_threadsafe(queue.put(None), loop)
 
     async def interrupt(self) -> None:
         """强制停掉音箱当前播放。小爱可能正在抢答，pause 只是暂停，stop 更彻底。"""
@@ -184,7 +212,7 @@ class Bridge:
             log(f"[抢断] pause 也失败: {exc}")
 
     async def _tts_once(self, text: str) -> bool:
-        for attempt in range(1, 4):
+        for attempt in range(1, 3):
             try:
                 ok = await self.mina.text_to_speech(self.device["deviceID"], text)
                 if ok:
@@ -192,24 +220,63 @@ class Bridge:
                 log(f"[播报] 第{attempt}次返回假值")
             except Exception as exc:
                 log(f"[播报] 第{attempt}次失败: {exc}")
-            await asyncio.sleep(2)
+            await asyncio.sleep(1.5)
         return False
 
     async def speak(self, text: str) -> None:
-        """逐句播报：长文本一次性下发容易被截断，也会显得像机器念稿。"""
-        sentences = split_sentences(text) or [text]
-        log(f"[播报] 共 {len(sentences)} 句")
-        for idx, sent in enumerate(sentences):
+        """逐句播报，用于兜底话术。"""
+        for idx, sent in enumerate(split_sentences(text) or [text]):
             if idx == 0:
-                await self.interrupt()  # 抢在开口之前清一次，别让残留的播放挡住
-                await asyncio.sleep(0.2)
-            ok = await self._tts_once(sent)
-            if not ok:
-                log(f"[播报] 放弃第 {idx + 1} 句")
+                await self.interrupt()
+                await asyncio.sleep(0.15)
+            if not await self._tts_once(sent):
                 return
-            # 等这句话念完再念下一句：按每秒约 4.5 个字估算
-            pause = len(sent) / 4.5 + SENTENCE_GAP
-            await asyncio.sleep(pause)
+            await asyncio.sleep(len(sent) / 4.5 + SENTENCE_GAP)
+
+    async def answer(self, question: str) -> None:
+        """流式应答：边生成边念，第一句到手就开始播。"""
+        key = self.conf.get("LLM_API_KEY")
+        if not key:
+            await self.speak(f"你说的是，{question.lstrip('帮我请').strip('，。？')}。模型还没接上，我先复述一遍。")
+            return
+
+        queue: asyncio.Queue = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        err: list[str] = []
+        threading.Thread(
+            target=self._stream_producer,
+            args=(question, queue, loop, err),
+            daemon=True,
+        ).start()
+
+        parts: list[str] = []
+        started = False
+        first_word_at = 0.0
+        while True:
+            sent = await queue.get()
+            if sent is None:
+                break
+            parts.append(sent)
+            if not started:
+                await self.interrupt()
+                await asyncio.sleep(0.15)
+                started = True
+                first_word_at = time.time()
+            if not await self._tts_once(sent):
+                log("[播报] 中途失败，停止本条")
+                break
+            await asyncio.sleep(len(sent) / 4.5 + SENTENCE_GAP)
+
+        answer = "".join(parts).strip()
+        if not answer:
+            reason = err[0] if err else "空回答"
+            log(f"[模型失败] {reason}")
+            await self.speak("模型这边没应上来，稍后再问我一次。")
+            return
+        log(f"[回答] {answer}")
+        self.history.append({"role": "user", "content": question})
+        self.history.append({"role": "assistant", "content": answer})
+        self.history = self.history[-MAX_HISTORY_TURNS * 2:]
 
     async def run(self) -> None:
         await self.setup()
@@ -229,12 +296,11 @@ class Bridge:
                 if not any(q.startswith(k) for k in KEY_WORDS):
                     log("[跳过] 不是交办类型的问句，交给小爱自己处理")
                     continue
-                # 先掐断小爱可能正在进行的原生回答，再去问模型：
-                # 模型要跑 1 秒多，等它返回再掐就晚了半句
+                # 先掐断小爱可能正在进行的原生回答，再去问模型
                 await self.interrupt()
-                answer = await asyncio.to_thread(self.ask_llm, q)
-                log(f"[回答] {answer}")
-                await self.speak(answer)
+                t0 = time.time()
+                await self.answer(q)
+                log(f"[耗时] 从识别到播报结束 {time.time() - t0:.1f}s")
             await asyncio.sleep(POLL_SECONDS)
 
 
